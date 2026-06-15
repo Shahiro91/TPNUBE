@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import List, Optional
+import re
 
 from fastapi import FastAPI, Request, Depends, HTTPException, Form
 from fastapi.responses import RedirectResponse, HTMLResponse
@@ -70,6 +71,17 @@ def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -
         return None
 
 
+email_pattern = re.compile(r"^[^@\s]+@[^@\s]+\.com$", re.IGNORECASE)
+password_pattern = re.compile(r"^(?=.*[A-Z])(?=.*\d).+$")
+
+def validate_registration(username: str, password: str) -> Optional[str]:
+    if not email_pattern.match(username):
+        return "El usuario debe ser un correo válido que contenga @ y .com"
+    if not password_pattern.match(password):
+        return "La contraseña debe tener al menos una mayúscula y un número"
+    return None
+
+
 def resolve_image_url(image: Optional[str]) -> Optional[str]:
     if not image:
         return None
@@ -129,6 +141,10 @@ def register_web(
     password: str = Form(...),
     db: Session = Depends(get_db),
 ):
+    validation_error = validate_registration(username, password)
+    if validation_error:
+        return render_template("register.html", error=validation_error)
+
     if db.query(models.User).filter(models.User.username == username).first():
         return render_template("register.html", error="El usuario ya existe")
 
@@ -208,6 +224,10 @@ def logout():
 
 @app.post("/auth/register", response_model=schemas.Token)
 def register(user_in: schemas.UserCreate, db: Session = Depends(get_db)):
+    validation_error = validate_registration(user_in.username, user_in.password)
+    if validation_error:
+        raise HTTPException(status_code=400, detail=validation_error)
+
     if db.query(models.User).filter(models.User.username == user_in.username).first():
         raise HTTPException(status_code=400, detail="Usuario ya existe")
 

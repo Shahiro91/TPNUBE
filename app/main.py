@@ -1,18 +1,18 @@
 from pathlib import Path
 from typing import List, Optional
-import re
-
-from fastapi import FastAPI, Request, Depends, HTTPException, Form
+from fastapi import FastAPI, Request, Depends, Form, HTTPException, status
 from fastapi.responses import RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.security import OAuth2PasswordRequestForm
+from jose import jwt
 from sqlalchemy.orm import Session
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from ldap3 import Server, Connection, ALL, SIMPLE, SUBTREE
 
 from .database import SessionLocal, engine, Base
-from . import models, schemas, auth
+from . import models, schemas
 
 Base.metadata.create_all(bind=engine)
+
 app = FastAPI()
 
 template_dir = Path(__file__).resolve().parent / "templates"
@@ -24,11 +24,19 @@ jinja_env = Environment(
     autoescape=select_autoescape(["html", "xml"]),
 )
 
+LDAP_SERVER = "ldap://192.168.56.101:389"
+LDAP_DOMAIN = "IFTS\\"
+LDAP_BASE_DN = "DC=IFTS,DC=local"
+SECRET_KEY = "MiClaveTpNube2026!"
+ALGORITHM = "HS256"
 
 def render_template(name: str, **context) -> HTMLResponse:
-    html = jinja_env.get_template(name).render(**context)
-    return HTMLResponse(content=html)
-
+    try:
+        html = jinja_env.get_template(name).render(**context)
+        return HTMLResponse(content=html)
+    except Exception as e:
+        # Si el HTML falla por variables raras, te escupe el error en texto limpio para saber qué falta
+        return HTMLResponse(content=f"<h3>Error en la plantilla HTML ({name}):</h3><pre>{str(e)}</pre>", status_code=500)
 
 def get_db():
     db = SessionLocal()
@@ -37,235 +45,168 @@ def get_db():
     finally:
         db.close()
 
-def get_current_user(request: Request, db: Session = Depends(get_db)):
-    token = None
-    auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.lower().startswith("bearer "):
-        token = auth_header.split(" ", 1)[1]
-    elif request.cookies.get("access_token"):
-        token = request.cookies.get("access_token")
+def authenticate_with_windows_server(username, password):
+    server = Server(LDAP_SERVER, get_info=ALL)
+    try:
+        conn = Connection(
+            server, 
+            user=f"{username}@IFTS.local", 
+            password=password, 
+            authentication=SIMPLE, 
+            check_names=True, 
+            raise_exceptions=True
+        )
+        conn.bind()
+    except Exception:
+        return None
 
+    conn.search(
+        search_base=LDAP_BASE_DN,
+        search_filter=f"(sAMAccountName={username})",
+        search_scope=SUBTREE,
+        attributes=["distinguishedName"]
+    )
+    
+    rol_usuario = "Empleado"
+    if conn.entries:
+        usuario_ad = conn.entries[0]
+        user_dn = str(usuario_ad.entry_dn)
+        if "OU=Gerencia" in user_dn:
+            rol_usuario = "Gerente"
+        elif "OU=Operador" in user_dn:
+            rol_usuario = "Operador"
+            
+    conn.unbind()
+    return {"username": username, "rol": rol_usuario}
+
+def get_current_user_from_cookie(request: Request) -> Optional[dict]:
+    token = request.cookies.get("session_token")
     if not token:
-        raise HTTPException(status_code=401, detail="Token no proporcionado")
+        return None
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if isinstance(payload, dict) and "rol" in payload:
+            return payload
+        return None
+    except Exception:
+        return None
 
-    payload = auth.decode_token(token)
-    username = payload.get("sub")
-    if username is None:
-        raise HTTPException(status_code=401, detail="Token inválido")
-
-    user = db.query(models.User).filter(models.User.username == username).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="Usuario no encontrado")
+def gerencia_required(request: Request):
+    user = get_current_user_from_cookie(request)
+    if not user or user.get("rol") != "Gerente":
+        raise HTTPException(status_code=403, detail="Permiso denegado.")
     return user
 
-def admin_required(current_user: models.User = Depends(get_current_user)):
-    if not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Permisos insuficientes")
-    return current_user
-
-
-def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -> Optional[models.User]:
-    try:
-        return get_current_user(request, db)
-    except HTTPException:
-        return None
-
-
-email_pattern = re.compile(r"^[^@\s]+@[^@\s]+\.com$", re.IGNORECASE)
-password_pattern = re.compile(r"^(?=.*[A-Z])(?=.*\d).+$")
-
-def validate_registration(username: str, password: str) -> Optional[str]:
-    if not email_pattern.match(username):
-        return "El usuario debe ser un correo válido que contenga @ y .com"
-    if not password_pattern.match(password):
-        return "La contraseña debe tener al menos una mayúscula y un número"
-    return None
-
+def operador_or_gerencia_required(request: Request):
+    user = get_current_user_from_cookie(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Sesión expirada.")
+    rol = user.get("rol")
+    if rol in ["Gerente", "Operador"]:
+        return user
+    raise HTTPException(status_code=403, detail="Permiso denegado.")
 
 def resolve_image_url(image: Optional[str]) -> Optional[str]:
-    if not image:
-        return None
-
+    if not image: return ""
     value = image.strip()
-    if not value:
-        return None
-
-    if value.startswith("www."):
-        return f"https://{value}"
-    if value.startswith(("http://", "https://", "data:", "/", "//")):
-        return value
-
+    if value.startswith("www."): return f"https://{value}"
+    if value.startswith(("http://", "https://", "data:", "/", "//")): return value
     return f"/static/{value.lstrip('/')}"
-
-
 def is_image_url(url: Optional[str]) -> bool:
-    if not url:
-        return False
-    lower_url = url.lower().split('?', 1)[0].split('#', 1)[0]
-    return lower_url.endswith((
-        '.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.avif', '.bmp', '.tiff'
-    ))
+    if not url: return False
+    return url.lower().split('?', 1)[0].split('#', 1)[0].endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp'))
 
 @app.get("/")
 def home(request: Request):
-    return render_template("index.html", error=None)
-
-@app.get("/login")
-def login_form(request: Request):
-    return render_template("index.html", error=None)
-
-@app.post("/login")
-def login_web(
-    request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
-    db: Session = Depends(get_db),
-):
-    user = db.query(models.User).filter(models.User.username == username).first()
-    if not user or not auth.verify_password(password, user.hashed_password):
-        return render_template("index.html", error="Usuario o contraseña incorrectos")
-
-    token = auth.create_access_token({"sub": user.username})
-    response = RedirectResponse(url="/products", status_code=302)
-    response.set_cookie(key="access_token", value=token, httponly=True, secure=False)
+    user = get_current_user_from_cookie(request)
+    if user and isinstance(user, dict) and "rol" in user:
+        return RedirectResponse(url="/products")
+    response = render_template("index.html", error=None)
+    response.delete_cookie("session_token")
     return response
 
-@app.get("/register")
-def register_form(request: Request):
-    return render_template("register.html", error=None)
+@app.post("/login")
+def web_login(username: str = Form(...), password: str = Form(...)):
+    user_info = authenticate_with_windows_server(username, password)
+    if not user_info:
+        return render_template("index.html", error="Usuario o contraseña incorrectos.")
+    
+    token_data = {"sub": user_info["username"], "rol": user_info["rol"]}
+    token = jwt.encode(token_data, SECRET_KEY, algorithm=ALGORITHM)
+    
+    response = RedirectResponse(url="/products", status_code=303)
+    response.set_cookie(key="session_token", value=token, httponly=True)
+    return response
 
-@app.post("/register")
-def register_web(
-    request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
-    db: Session = Depends(get_db),
-):
-    validation_error = validate_registration(username, password)
-    if validation_error:
-        return render_template("register.html", error=validation_error)
-
-    if db.query(models.User).filter(models.User.username == username).first():
-        return render_template("register.html", error="El usuario ya existe")
-
-    user = models.User(
-        username=username,
-        hashed_password=auth.get_password_hash(password),
-        is_admin=False,
-    )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    token = auth.create_access_token({"sub": user.username})
-    response = RedirectResponse(url="/products", status_code=302)
-    response.set_cookie(key="access_token", value=token, httponly=True, secure=False)
+@app.get("/logout")
+def web_logout():
+    response = RedirectResponse(url="/")
+    response.delete_cookie("session_token")
     return response
 
 @app.get("/products")
-def products_page(
-    request: Request,
-    db: Session = Depends(get_db),
-    current_user: Optional[models.User] = Depends(get_current_user_optional),
-):
+def products_page(request: Request, db: Session = Depends(get_db)):
+    current_user = get_current_user_from_cookie(request)
+    if not current_user:
+        return RedirectResponse(url="/")
+        
     products = db.query(models.Product).all()
     for product in products:
         product.image_url = resolve_image_url(product.image)
         product.image_is_direct = is_image_url(product.image_url)
+    
+    user_rol = current_user.get("rol", "Empleado")
+    es_gerente = (user_rol == "Gerente")
+    
+    # Proveemos un diccionario que responda a CUALQUIER variable que use tu products.html
+    compat_user = {
+        "sub": current_user.get("sub"),
+        "username": current_user.get("sub"),
+        "rol": user_rol,
+        "roles": ["Gerencia"] if es_gerente else [user_rol],
+        "is_admin": es_gerente,
+        "admin": es_gerente
+    }
+    
     return render_template(
         "products.html",
         products=products,
-        current_user=current_user,
+        current_user=compat_user,
+        user=compat_user,
+        es_gerencia=es_gerente,
+        es_operador=(user_rol == "Operador"),
+        es_vendedor=(user_rol == "Empleado"),
+        is_admin=es_gerente,
+        admin=es_gerente
     )
 
 @app.post("/products/add")
 def add_product_web(
-    request: Request,
-    name: str = Form(...),
-    description: str = Form(""),
-    price: float = Form(...),
-    stock: int = Form(0),
-    image: str = Form(""),
-    category: str = Form(""),
-    db: Session = Depends(get_db),
-    _: models.User = Depends(admin_required),
+    name: str = Form(...), description: str = Form(""), price: float = Form(...),
+    stock: int = Form(0), image: str = Form(""), category: str = Form(""),
+    db: Session = Depends(get_db), user: dict = Depends(gerencia_required)
 ):
-    p = models.Product(
-        name=name,
-        description=description,
-        price=price,
-        stock=stock,
-        image=image,
-        category=category,
-    )
+    p = models.Product(name=name, description=description, price=price, stock=stock, image=image, category=category)
     db.add(p)
     db.commit()
-    db.refresh(p)
-    return RedirectResponse(url="/products", status_code=302)
+    return RedirectResponse(url="/products", status_code=303)
 
 @app.post("/products/delete")
-def delete_product_web(
-    request: Request,
-    product_id: int = Form(...),
-    db: Session = Depends(get_db),
-    _: models.User = Depends(admin_required),
-):
+def delete_product_web(product_id: int = Form(...), db: Session = Depends(get_db), user: dict = Depends(gerencia_required)):
     product = db.query(models.Product).filter(models.Product.id == product_id).first()
     if product:
         db.delete(product)
         db.commit()
-    return RedirectResponse(url="/products", status_code=302)
+    return RedirectResponse(url="/products", status_code=303)
 
-@app.get("/logout")
-def logout():
-    response = RedirectResponse(url="/login", status_code=302)
-    response.delete_cookie("access_token")
-    return response
+@app.post("/products/update_stock")
+def update_stock_web(product_id: int = Form(...), new_stock: int = Form(...), db: Session = Depends(get_db), user: dict = Depends(operador_or_gerencia_required)):
+    product = db.query(models.Product).filter(models.Product.id == product_id).first()
+    if product:
+        product.stock = new_stock
+        db.commit()
+    return RedirectResponse(url="/products", status_code=303)
 
-@app.post("/auth/register", response_model=schemas.Token)
-def register(user_in: schemas.UserCreate, db: Session = Depends(get_db)):
-    validation_error = validate_registration(user_in.username, user_in.password)
-    if validation_error:
-        raise HTTPException(status_code=400, detail=validation_error)
-
-    if db.query(models.User).filter(models.User.username == user_in.username).first():
-        raise HTTPException(status_code=400, detail="Usuario ya existe")
-
-    user = models.User(
-        username=user_in.username,
-        hashed_password=auth.get_password_hash(user_in.password),
-        is_admin=False,
-    )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    token = auth.create_access_token({"sub": user.username})
-    return {"access_token": token, "token_type": "bearer"}
-
-@app.post("/auth/login", response_model=schemas.Token)
-def login_api(
-    form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)
-):
-    user = db.query(models.User).filter(models.User.username == form_data.username).first()
-    if not user or not auth.verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(status_code=400, detail="Credenciales incorrectas")
-
-    token = auth.create_access_token({"sub": user.username})
-    return {"access_token": token, "token_type": "bearer"}
-
-@app.get("/api/products", response_model=List[schemas.ProductOut])
+@app.get("/api/products")
 def list_products(db: Session = Depends(get_db)):
     return db.query(models.Product).all()
-
-@app.post("/products", response_model=schemas.ProductOut, status_code=201)
-def create_product(
-    product_in: schemas.ProductCreate,
-    db: Session = Depends(get_db),
-    _: models.User = Depends(admin_required),
-):
-    p = models.Product(**product_in.dict())
-    db.add(p)
-    db.commit()
-    db.refresh(p)
-    return p

@@ -79,7 +79,9 @@
             <label for="description">Descripción</label>
             <textarea id="description" name="description"></textarea>
           </div>
+          {% if user.rol == 'Gerente' %}
           <button type="submit">Guardar producto</button>
+          {% endif %}
         </form>
       </section>
     {% else %}
@@ -111,11 +113,19 @@
               {% if product.category %}
                 <p><strong>Categoría:</strong> {{ product.category }}</p>
               {% endif %}
-
+              {% if es_operador %}
+                <form method="post" action="/products/update_stock" style="margin-top:14px; display:flex; gap:8px; align-items:center;">
+                  <input type="hidden" name="product_id" value="{{ product.id }}" />
+                  <input name="new_stock" type="number" value="{{ product.stock }}" min="0" required style="width:90px; padding:10px; border:1px solid #d4d4d8; border-radius:8px; font-size:14px;" />
+                  <button type="submit" style="padding:10px 14px; font-size:14px;">Cambiar stock</button>
+                </form>
+              {% endif %}
               {% if current_user and current_user.is_admin %}
                 <form method="post" action="/products/delete" style="margin-top:14px;">
                   <input type="hidden" name="product_id" value="{{ product.id }}" />
+                  {% if user.rol == 'Gerente' %}
                   <button type="submit" style="background:#dc2626; border:none; color:white; padding:10px 14px; border-radius:8px; cursor:pointer;">Eliminar producto</button>
+                  {% endif %}
                 </form>
               {% endif %}
             </article>
